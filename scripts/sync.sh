@@ -104,6 +104,10 @@ git_dir=$(git rev-parse --git-dir) || fail "$root is not a Git repository."
 for busy in rebase-merge rebase-apply MERGE_HEAD; do
   [ -e "$git_dir/$busy" ] && fail "A rebase or merge is in progress in $root. Finish it by hand."
 done
+# A conflict left by a stash pop, outside any rebase or merge: the autostash of
+# step 4 cannot save it, so every run would stop there with a misleading message.
+unmerged=$(git diff --name-only --diff-filter=U | head -1)
+[ -n "$unmerged" ] && fail "$unmerged is in conflict in $root. Resolve it, then git add it."
 branch=$(git symbolic-ref -q --short HEAD)
 if [ "$branch" != main ]; then
   say "Skipped: $root is on ${branch:-a detached HEAD}, not main."
