@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -9,8 +18,12 @@ import { forgetNeedsAuth, prepareLaunch } from "./mcp-oauth.ts";
 import { umamiEnv } from "./analytics/umami.ts";
 import { readSecrets, storeSecrets, variables } from "./mcp-secrets.ts";
 
-// A fake infisical on the PATH: `export` prints a JSON store, `secrets set`
-// copies the file it is given, the arguments are logged.
+// A fake infisical on the PATH: `login status` reports a session, `export`
+// prints a JSON store, `secrets set` copies the file it is given, the
+// arguments are logged.
+const SIGNED_IN = JSON.stringify({
+  sessions: [{ principalType: "user", status: "authenticated", token: { exp: 4e9 } }],
+});
 const base = mkdtempSync(join(tmpdir(), "opai-secrets-"));
 const root = join(base, "root");
 const bin = join(base, "bin");
@@ -25,6 +38,7 @@ writeFileSync(
   `#!/bin/sh
 echo "$@" >> "${base}/calls"
 case "$1 $2" in
+  "login status") echo '${SIGNED_IN}' ;;
   "export "*) cat "${base}/store" ;;
   "secrets folders") printf 'Response Code: 400 Bad Request\nMessage: Folder with name mcp already exists in path /\nIf this issue continues, get support at https://infisical.com/slack\n' >&2; exit 1 ;;
   "secrets set") for arg in "$@"; do case "$arg" in --file=*) cp "\${arg#--file=}" "${base}/stored" ;; esac; done ;;
@@ -143,7 +157,98 @@ test("signed out of Infisical, the Umami keys say why they are missing", () => {
   );
   const { env, infisical } = umamiEnv(other, {});
   assert.equal(env.UMAMI_ADMIN_API_KEY, undefined);
-  assert.match(infisical!, /^Infisical: no logged in details/);
+  assert.match(infisical!, /^Infisical status unknown \(no logged in details/);
+});
+
+// An instance whose CLI profile is bound to its folder, as `infisical login --profile` leaves it.
+function scoped(name: string, status: string) {
+  const dir = join(base, name);
+  const home = join(base, `home-${name}`);
+  mkdirSync(join(home, ".infisical"), { recursive: true });
+  mkdirSync(dir);
+  writeFileSync(
+    join(dir, ".infisical.yaml"),
+    "secrets-management:\n    default-environment: prod\n",
+  );
+  writeFileSync(
+    join(home, ".infisical", "infisical-config.json"),
+    JSON.stringify({
+      activeProfile: "work",
+      profiles: [
+        { name: "work", organizationName: "Work", email: "me@example.com" },
+        { name: "home", organizationName: "Home", email: "me@example.com" },
+      ],
+      directoryProfiles: { [base]: "work", [dir]: "home" },
+    }),
+  );
+  // Like the real CLI: `login status` reports, any other command starts a login.
+  writeFileSync(
+    join(bin, "infisical"),
+    `#!/bin/sh\ncase "$1 $2" in\n  "login status") ${status} ;;\n  *) echo "$@" >> "${base}/${name}-calls" ;;\nesac\n`,
+  );
+  return { dir, home };
+}
+
+function withHome<T>(home: string, run: () => T): T {
+  const saved = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    return run();
+  } finally {
+    process.env.HOME = saved;
+  }
+}
+
+test("signed out, nothing runs that would open a login page, and the profile to sign in is named", () => {
+  const { dir, home } = scoped("expired", `echo '{"sessions": []}'`);
+  withHome(home, () => {
+    assert.throws(
+      () => readSecrets(dir),
+      /Infisical signed out, profile home \(organization Home, me@example\.com\): run `infisical login --profile home`, then pick Home on the page/,
+    );
+    assert.throws(() => storeSecrets(dir, { A: "a" }), /signed out/);
+  });
+  assert.ok(!existsSync(join(base, "expired-calls")));
+  if (process.platform === "darwin") {
+    // Told once an hour, not at every helper: the second refusal leaves the stamp as it was.
+    const stamp = join(dir, ".local", "infisical-told-home");
+    const { mtimeMs } = statSync(stamp);
+    withHome(home, () => assert.throws(() => readSecrets(dir), /signed out/));
+    assert.equal(statSync(stamp).mtimeMs, mtimeMs);
+  }
+});
+
+test("an expired token counts as signed out", () => {
+  const session = JSON.stringify({
+    sessions: [{ principalType: "user", status: "authenticated", token: { exp: 1 } }],
+  });
+  const { dir, home } = scoped("stale", `echo '${session}'`);
+  withHome(home, () => assert.throws(() => readSecrets(dir), /session expired, profile home/));
+  assert.ok(!existsSync(join(base, "stale-calls")));
+});
+
+test("a locked keychain is told apart from a signed-out profile", () => {
+  const { dir, home } = scoped(
+    "locked",
+    "echo 'error: failed to fetch credentials from keyring because [err=exit status 36]' >&2; exit 1",
+  );
+  withHome(home, () => assert.throws(() => readSecrets(dir), /keychain is locked/));
+  assert.ok(!existsSync(join(base, "locked-calls")));
+});
+
+test("a CLI that never answers is stopped with what it started", () => {
+  // Like a login waiting for its browser page.
+  const { dir, home } = scoped("stuck", `sleep 600 & echo $! > "${base}/stuck.pid"; wait`);
+  process.env.OPAI_INFISICAL_TIMEOUT = "1";
+  try {
+    withHome(home, () =>
+      assert.throws(() => readSecrets(dir), /status unknown \(Infisical: no answer within 1 s/),
+    );
+  } finally {
+    delete process.env.OPAI_INFISICAL_TIMEOUT;
+  }
+  const stuck = Number(readFileSync(join(base, "stuck.pid"), "utf8"));
+  assert.throws(() => process.kill(stuck, 0), { code: "ESRCH" });
 });
 
 test("a server Opai signed in to leaves Claude Code's needs-auth cache", () => {
