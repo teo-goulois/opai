@@ -167,6 +167,10 @@ fi
 if [ -n "$node" ]; then
   OPAI_HOME="$root" "$node" "$engine/packages/context/src/mcp-cli.ts" sync > /dev/null 2>&1 ||
     say "Could not write the MCP servers into the tools' configs."
+  # Every Infisical CLI profile, the dev servers' too: a notification names
+  # each one to sign in again (once an hour), before a command opens a login page.
+  OPAI_HOME="$root" "$node" "$engine/packages/context/src/infisical-profiles.ts" check > /dev/null 2>&1 ||
+    say "Could not check the Infisical profiles."
 fi
 
 # 6. Send this machine's commits, yours and the agents'.
